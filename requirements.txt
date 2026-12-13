@@ -1,0 +1,12 @@
+anthropic>=0.40
+openai>=1.0
+onnx-asr[cpu,hub]>=0.13
+soundcard>=0.4.4
+numpy
+python-docx
+pypdf
+transcribe-cpp>=0.6
+sherpa-onnx>=2.0
+truststore
+# build only:
+pyinstaller

@@ -1,0 +1,39 @@
+# --- never commit: real meetings (audio, transcripts, notes) ---
+meetings/
+*.wav
+*.mp3
+*.m4a
+Transkripte/
+Summaries/
+Audio/
+
+# --- secrets / per-user settings ---
+.env
+.env.*
+*.key
+*api_key*
+window.json
+voice_profile.npy
+*.npy
+log.txt
+
+# --- models (downloaded by the app, far too large for git) ---
+models/
+*.gguf
+*.onnx
+*.part
+
+# --- build output: shared via GitHub Releases, not in the repo ---
+build/
+dist/
+*.zip
+*.spec
+
+# --- local environment ---
+.venv/
+__pycache__/
+*.pyc
+
+# --- local leftovers ---
+*_backup.py
+*.lnk
