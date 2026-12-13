@@ -14,11 +14,16 @@ Optionally add an AI assistant (Claude or OpenAI) for quick questions during the
 
 1. Download the zip from **Releases**, unzip it and double-click **Meeting Copilot.exe**.
    (SmartScreen warning? **More info → Run anyway**; the app isn't code-signed.)
-2. On first start, download the speech model in the app, and choose **Claude**, **OpenAI** or **No key - transcript only**.
+2. On first start, pick and download a speech model in the app, and choose **Claude**, **OpenAI** or **No key - transcript only**.
 3. Pick **Online** or **In person** and press **◉** to record. Press **◉** again to end.
 
 Recordings, transcripts and notes are saved to `Documents\Meeting Copilot`. Everything else (devices, speaker names,
 voice filter, project folder as context, re-transcribe) is in the **•••** menu. Use a headset for the best results.
+
+**Speech model:** Cohere Transcribe (most accurate, default), Parakeet Ultra (faster, for PCs without a graphics chip)
+or both. **AI model:** a few tested Claude and OpenAI models. Change both under **•••**.
+
+**Updates:** the app checks GitHub for new versions and offers to install them with one click.
 
 ## Run from source
 
@@ -28,7 +33,7 @@ python -m venv .venv
 .\start.bat
 ```
 
-`python build.py` builds the portable zip into `dist\`.
+`python build.py` builds the portable zip into `dist\`. To release: raise `APP_VERSION` in `meeting_copilot.py`, build, and upload the zip to a GitHub release tagged `v<version>`.
 
 Optional personal files in `%LOCALAPPDATA%\MeetingCopilot` (never part of the repo): `profile.md` (about you and your team,
 added to the AI instructions) and `notes_prompt.md` (your own meeting-notes template).

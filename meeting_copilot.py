@@ -47,10 +47,28 @@ MIN_SEGMENT_SEC = 0.6        # ignore tiny blips
 PARTIAL_EVERY_SEC = 0.7      # how often the live (unfinished) text is refreshed
 PARTIAL_MIN_SEC = 0.5        # don't bother before this much speech
 
-LIVE_MODEL = os.environ.get("COPILOT_LIVE_MODEL", "claude-sonnet-5-5")
-SUMMARY_MODEL = os.environ.get("COPILOT_SUMMARY_MODEL", "claude-sonnet-5-5")
-OPENAI_LIVE_MODEL = os.environ.get("COPILOT_OPENAI_LIVE_MODEL", "gpt-5-mini")
-OPENAI_SUMMARY_MODEL = os.environ.get("COPILOT_OPENAI_SUMMARY_MODEL", "gpt-5")
+APP_VERSION = "0.0.1"
+UPDATE_REPO = "twiesbach/meeting-copilot"     # GitHub releases are checked for newer versions
+
+# Speech models the user can choose from (all tested). Settings key "speech".
+SPEECH_MODES = {
+    "cohere": ("Cohere Transcribe", "most accurate, ~2.4 GB"),
+    "parakeet": ("Parakeet Ultra", "fast and light, ~700 MB, best for PCs without a graphics chip"),
+    "both": ("Both", "Parakeet for the live text, Cohere for finished sentences, ~3.1 GB"),
+}
+# AI models per provider: key -> (label, live model, notes model). Settings key "<provider>_model".
+AI_MODELS = {
+    "claude": {
+        "sonnet": ("Claude Sonnet 5.5 (recommended)", "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        "opus": ("Sonnet 5.5 live, Opus 5.5 for notes (better notes, higher cost)", "claude-sonnet-5-5", "claude-opus-5-5"),
+        "haiku": ("Claude Haiku 5.5 (fastest, cheapest)", "claude-haiku-5-5", "claude-haiku-5-5"),
+    },
+    "openai": {
+        "mini": ("GPT-5 mini live, GPT-5 for notes (recommended)", "gpt-5-mini", "gpt-5"),
+        "cheap": ("GPT-5 mini only (cheapest)", "gpt-5-mini", "gpt-5-mini"),
+        "full": ("GPT-5 for everything (slower)", "gpt-5", "gpt-5"),
+    },
+}
 PROVIDERS = {   # AI assistants the user can pick at first start (or none: transcript only)
     "claude": {"label": "Claude (Anthropic)", "env": "ANTHROPIC_API_KEY", "hint": "sk-ant-…",
                "url": "https://console.anthropic.com/settings/keys"},
@@ -445,9 +463,28 @@ def find_accurate_model():
     return found[0] if found else None
 
 
+def speech_mode() -> str:
+    """'cohere' / 'parakeet' / 'both' (settings "speech"; env COPILOT_SPEECH overrides)."""
+    m = os.environ.get("COPILOT_SPEECH") or load_ui_settings().get("speech")
+    if m in SPEECH_MODES:
+        return m
+    return "parakeet" if load_ui_settings().get("accurate", True) is False else "cohere"
+
+
+def speech_missing(mode=None) -> list:
+    """[(name, url, size)] of models the chosen speech mode still needs."""
+    mode = mode or speech_mode()
+    need = []
+    if mode in ("parakeet", "both") and not find_ultra_model():
+        need.append(("Parakeet Ultra", ULTRA_URL, "~700 MB"))
+    if mode in ("cohere", "both") and not find_accurate_model():
+        need.append(("Cohere Transcribe", ACCURATE_URL, "~2.4 GB"))
+    return need
+
+
 def load_accurate():
-    """The accurate model for finished sentences, or None (not downloaded / switched off / failed)."""
-    if os.environ.get("COPILOT_ACCURATE", "1") != "1" or not load_ui_settings().get("accurate", True):
+    """Cohere for finished sentences (modes 'cohere' and 'both'), or None (not downloaded / not chosen / failed)."""
+    if os.environ.get("COPILOT_ACCURATE", "1") != "1" or speech_mode() == "parakeet":
         return None
     path = find_accurate_model()
     if not path:
@@ -470,7 +507,8 @@ def find_voice_model():
 
 
 def speech_model_ready():
-    return bool(find_ultra_model() or find_accurate_model())
+    """The chosen speech mode has its models (the app falls back to whatever exists if not)."""
+    return not speech_missing()
 
 
 class VoiceProfile:
@@ -707,7 +745,7 @@ def find_ultra_model():
     return found[0] if found else None
 
 
-def download_ultra(progress=lambda done, total: None, cancel=None, url=ULTRA_URL):
+def download_ultra(progress=lambda done, total: None, cancel=None, url=ULTRA_URL, dest_dir=None):
     """Download a model (default Parakeet Ultra, ~700 MB) to %LOCALAPPDATA%\\MeetingCopilot\\models. Returns the path."""
     import urllib.request
     try:
@@ -715,7 +753,7 @@ def download_ultra(progress=lambda done, total: None, cancel=None, url=ULTRA_URL
         truststore.inject_into_ssl()
     except Exception:
         pass
-    dest = APP_DATA / "models" / url.rsplit("/", 1)[1]
+    dest = Path(dest_dir or APP_DATA / "models") / url.rsplit("/", 1)[1]
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(".part")
     req = urllib.request.Request(url, headers={"User-Agent": "meeting-copilot"})
@@ -807,6 +845,84 @@ def check_api_key(key, provider="claude"):
         return f"Could not reach the {PROVIDERS[provider]['label']} API: {e}"
 
 
+def _version(tag: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", tag)[:3]) or (0,)
+
+
+def check_update():
+    """Newest GitHub release (pre-releases included) if it is newer than this app, else None.
+    Returns {"tag", "zip", "size", "page"}. Silent on any error (offline, private repo, rate limit)."""
+    import urllib.request
+    try:
+        try:
+            import truststore
+            truststore.inject_into_ssl()
+        except Exception:
+            pass
+        req = urllib.request.Request(f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=10",
+                                     headers={"User-Agent": "meeting-copilot", "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            releases = json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        print(f"[update] check failed: {e}")
+        return None
+    best = None
+    for rel in releases:
+        if rel.get("draft"):
+            continue
+        zips = [a for a in rel.get("assets", []) if a.get("name", "").lower().endswith(".zip")]
+        if zips and (best is None or _version(rel["tag_name"]) > _version(best["tag"])):
+            best = {"tag": rel["tag_name"], "zip": zips[0]["browser_download_url"], "size": zips[0].get("size", 0),
+                    "page": rel.get("html_url", "")}
+    if best and _version(best["tag"]) > _version(APP_VERSION):
+        return best
+    return None
+
+
+def install_update(info, progress=lambda done, total: None):
+    """Download the release zip, unpack it, and hand over to a small script that waits for this app
+    to close, copies the new files over the app folder (models and settings stay) and restarts it."""
+    import subprocess, zipfile
+    app_dir = Path(sys.executable).parent
+    upd = APP_DATA / "update"
+    shutil_rm(upd)
+    upd.mkdir(parents=True, exist_ok=True)
+    zpath = download_ultra(progress, url=info["zip"], dest_dir=upd)
+    with zipfile.ZipFile(zpath) as z:
+        z.extractall(upd / "new")
+    exes = list((upd / "new").rglob("Meeting Copilot.exe"))
+    if not exes:
+        raise RuntimeError("the download contains no Meeting Copilot.exe")
+    src = exes[0].parent
+    script = APP_DATA / "update.cmd"
+    script.write_text("\r\n".join([
+        "@echo off",
+        ":wait",
+        f'"%SystemRoot%\\System32\\tasklist.exe" /FI "PID eq {os.getpid()}" | "%SystemRoot%\\System32\\find.exe" "{os.getpid()}" >nul'
+        ' && ("%SystemRoot%\\System32\\ping.exe" -n 2 127.0.0.1 >nul & goto wait)',
+        f'"%SystemRoot%\\System32\\robocopy.exe" "{src / "_internal"}" "{app_dir / "_internal"}" /MIR /R:5 /W:1 >nul',
+        f'"%SystemRoot%\\System32\\robocopy.exe" "{src}" "{app_dir}" /E /XD "{src / "_internal"}" /R:5 /W:1 >nul',
+        f'start "" "{app_dir / "Meeting Copilot.exe"}"',
+        f'rmdir /s /q "{upd}"',
+    ]) + "\r\n", encoding="utf-8", newline="")
+    subprocess.Popen(["cmd", "/c", str(script)], close_fds=True,
+                     creationflags=0x08000000)   # CREATE_NO_WINDOW
+
+
+def shutil_rm(p: Path):
+    import shutil
+    shutil.rmtree(p, ignore_errors=True)
+
+
+def app_folder_writable() -> bool:
+    try:
+        t = Path(sys.executable).parent / ".write_test"
+        t.write_text("x"); t.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def ai_provider():
     """'claude' / 'openai' / 'none' (transcript only), or None if the user hasn't chosen yet."""
     p = load_ui_settings().get("ai_provider")
@@ -815,8 +931,17 @@ def ai_provider():
     return "claude" if get_api_key("claude") else None     # installs from before the choice existed
 
 
+def ai_models(provider) -> tuple:
+    """(live model, notes model) for the provider: settings "<provider>_model", env variables override."""
+    opts = AI_MODELS.get(provider, AI_MODELS["claude"])
+    _, live, notes = opts.get(load_ui_settings().get(f"{provider}_model")) or next(iter(opts.values()))
+    pre = "COPILOT_OPENAI_" if provider == "openai" else "COPILOT_"
+    return os.environ.get(pre + "LIVE_MODEL") or live, os.environ.get(pre + "SUMMARY_MODEL") or notes
+
+
 class AI:
-    """The AI assistant behind questions and notes: Claude or OpenAI, same prompts for both."""
+    """The AI assistant behind questions and notes: Claude or OpenAI, same prompts for both.
+    The model is read from the settings on every call, so a change in ••• applies right away."""
 
     def __init__(self, provider):
         self.provider = provider
@@ -853,7 +978,7 @@ class AI:
         """Yields the answer text piece by piece."""
         if self.provider == "openai":
             resp = self._openai_call(
-                model=OPENAI_LIVE_MODEL, stream=True, max_completion_tokens=max_tokens * 5,   # reasoning counts too
+                model=ai_models("openai")[0], stream=True, max_completion_tokens=max_tokens * 5,   # reasoning counts too
                 reasoning_effort="minimal" if fast else "low",
                 messages=[{"role": "system", "content": self._sys_text(system, context)},
                           {"role": "user", "content": user}])
@@ -861,8 +986,13 @@ class AI:
                 if chunk.choices and chunk.choices[0].delta.content:
                     yield chunk.choices[0].delta.content
             return
-        extra = {"thinking": {"type": "between_tools"}} if fast else {}
-        with self.client.messages.stream(model=LIVE_MODEL, max_tokens=max_tokens, system=self._blocks(system, context),
+        model = ai_models("claude")[0]
+        extra = {}
+        if fast and model.startswith("claude-sonnet-5-5"):
+            extra = {"thinking": {"type": "between_tools"}}      # no thinking -> first words within a second
+        elif fast and model.startswith("claude-haiku"):
+            extra = {"thinking": {"type": "disabled"}}
+        with self.client.messages.stream(model=model, max_tokens=max_tokens, system=self._blocks(system, context),
                                          messages=[{"role": "user", "content": user}],
                                          output_config={"effort": "low"}, **extra) as st:
             for chunk in st.text_stream:
@@ -871,18 +1001,21 @@ class AI:
     def complete(self, system, context, user, max_tokens=4000):
         """The whole answer at once (meeting notes)."""
         if self.provider == "openai":
-            r = self._openai_call(model=OPENAI_SUMMARY_MODEL, max_completion_tokens=max_tokens * 4,
+            r = self._openai_call(model=ai_models("openai")[1], max_completion_tokens=max_tokens * 4,
                                   reasoning_effort="low",
                                   messages=[{"role": "system", "content": self._sys_text(system, context)},
                                             {"role": "user", "content": user}])
             return (r.choices[0].message.content or "").strip()
-        r = self.client.messages.create(model=SUMMARY_MODEL, max_tokens=max_tokens, system=self._blocks(system, context),
+        r = self.client.messages.create(model=ai_models("claude")[1], max_tokens=max_tokens, system=self._blocks(system, context),
                                         messages=[{"role": "user", "content": user}])
         return "".join(b.text for b in r.content if getattr(b, "type", "") == "text").strip()
 
 
 def load_asr():
     global PARTIAL_EVERY_SEC
+    if speech_mode() == "cohere" and (acc := load_accurate()) is not None:
+        print("[asr] Cohere Transcribe for live text and finished sentences")
+        return acc                                   # one model for everything
     if os.environ.get("COPILOT_ASR", "ultra") == "ultra":
         path = find_ultra_model()
         if path and path.exists():
@@ -899,8 +1032,8 @@ def load_asr():
                 return m
             except Exception as e:
                 print(f"[asr] Parakeet Ultra failed ({e}), falling back to Parakeet v3 (ONNX)")
-        elif (acc := load_accurate()) is not None:
-            print("[asr] Parakeet Ultra not found, using the accurate model for live text too")
+        elif (acc := load_accurate() or (UltraASR(find_accurate_model()) if find_accurate_model() else None)) is not None:
+            print("[asr] Parakeet Ultra not found, using Cohere Transcribe for live text too")
             return acc
         else:
             print("[asr] Parakeet Ultra not found in Handy's downloads, using Parakeet v3 (ONNX)")
@@ -1792,6 +1925,8 @@ class App:
         root.after(500, self._tick)
         root.after(50, self._win_style)
         threading.Thread(target=self._preload, daemon=True).start()
+        if os.environ.get("COPILOT_NO_UPDATE") != "1":
+            root.after(4000, self.check_updates)
         if not self.armed:
             self.start_recording()
         if context_folder and not TRANSCRIPT_ONLY:
@@ -1844,16 +1979,30 @@ class App:
             on = load_ui_settings().get("voice_filter", True)
             m.add_command(label=("✓ " if on else "    ") + "Filter background voices on my mic (online)",
                           command=self.toggle_voice_filter)
-        if find_accurate_model():
-            on = load_ui_settings().get("accurate", True)
-            m.add_command(label=("✓ " if on else "    ") + "Accurate speech model (Cohere)"
-                          + ("  (next meeting)" if recording else ""),
-                          command=lambda: save_ui_settings(accurate=not load_ui_settings().get("accurate", True)))
-        elif not getattr(self, "_dl_running", False):
-            m.add_command(label="Download accurate speech model (~2.4 GB)…", command=self.download_accurate)
+        sub = tk.Menu(m, tearoff=0)
+        cur = speech_mode()
+        for key, (name, desc) in SPEECH_MODES.items():
+            miss = speech_missing(key)
+            sub.add_command(label=("✓ " if key == cur else "    ") + f"{name} - {desc}"
+                            + ("  (downloads first)" if miss else ""),
+                            command=lambda k=key: self.set_speech_mode(k))
+        m.add_cascade(label="Speech model" + ("  (next meeting)" if recording else ""), menu=sub)
+        if not TRANSCRIPT_ONLY and prov in AI_MODELS:
+            sub = tk.Menu(m, tearoff=0)
+            curm = load_ui_settings().get(f"{prov}_model") or next(iter(AI_MODELS[prov]))
+            for key, (label, _, _) in AI_MODELS[prov].items():
+                sub.add_command(label=("✓ " if key == curm else "    ") + label,
+                                command=lambda k=key: (save_ui_settings(**{f"{prov}_model": k}),
+                                                       self.status.config(text=f"AI model: {AI_MODELS[prov][k][0]}")))
+            m.add_cascade(label="AI model", menu=sub)
         m.add_separator()
         m.add_command(label="Re-transcribe from saved audio" + ("" if self.closable else "  (after meeting ends)"),
                       command=self.retranscribe, state="normal" if self.closable else "disabled")
+        upd = getattr(self, "update_info", None)
+        m.add_command(label=(f"Install update {upd['tag']}…" if upd else f"Check for updates (version {APP_VERSION})")
+                      + ("  (after meeting)" if upd and recording else ""),
+                      command=(self.offer_update if upd else lambda: self.check_updates(manual=True)),
+                      state="disabled" if upd and recording else "normal")
         m.add_command(label="Resize: drag the bottom-right corner", state="disabled")
         m.tk_popup(self.more.winfo_rootx(), self.more.winfo_rooty() + self.more.winfo_height())
 
@@ -1932,26 +2081,111 @@ class App:
         self.voice = VoiceProfile.load() if on else None
         self.status.config(text="Background filter on" if self.voice else "Background filter off")
 
-    def download_accurate(self):
-        """Fetch Cohere Transcribe 2.0 in the background; it is used from the next meeting on."""
+    def set_speech_mode(self, mode):
+        """Choose the speech model; missing models are downloaded in the background first."""
+        save_ui_settings(speech=mode)
+        missing = speech_missing(mode)
+        name = SPEECH_MODES[mode][0]
+        if not missing:
+            self.status.config(text=f"Speech model: {name} · used from the next meeting")
+            return
         if getattr(self, "_dl_running", False):
+            self.status.config(text="A download is already running")
             return
         self._dl_running = True
 
-        def prog(done, total):
-            if total:
-                self.ui_q.put(("status", f"Downloading accurate model… {done * 100 // total}%"))
-
         def run():
             try:
-                download_ultra(prog, url=ACCURATE_URL)
-                save_ui_settings(accurate=True)
-                self.ui_q.put(("status", "Accurate model ready · used from the next meeting"))
+                for mname, url, _ in missing:
+                    def prog(done, total, mname=mname):
+                        if total:
+                            self.ui_q.put(("status", f"Downloading {mname}… {done * 100 // total}%"))
+                    download_ultra(prog, url=url)
+                self.ui_q.put(("status", f"Speech model: {name} ready · used from the next meeting"))
             except Exception as e:
                 self.ui_q.put(("status", f"Download failed: {e}"))
             finally:
                 self._dl_running = False
         threading.Thread(target=run, daemon=True).start()
+
+    # --- updates
+    def check_updates(self, manual=False):
+        """Ask GitHub for a newer release (automatically at most once a day)."""
+        if not manual:
+            last = load_ui_settings().get("update_checked", 0)
+            if time.time() - last < 20 * 3600:
+                return
+        if manual:
+            self.status.config(text="Checking for updates…")
+
+        def run():
+            info = check_update()
+            save_ui_settings(update_checked=time.time())
+            self.ui_q.put(("update", (info, manual)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def offer_update(self):
+        info = getattr(self, "update_info", None)
+        if not info or (self.t0 is not None and not self.stop_event.is_set()):
+            return
+        mb = f" ({info['size'] / 1e6:.0f} MB)" if info.get("size") else ""
+        if FROZEN and app_folder_writable():
+            self._ask_popup(f"Update {info['tag']} available",
+                            f"You have version {APP_VERSION}. The update{mb} is downloaded, then the app "
+                            "restarts. Settings, models and meetings are kept.", "Update now", self.run_update)
+        else:
+            import webbrowser
+            self._ask_popup(f"Update {info['tag']} available",
+                            f"You have version {APP_VERSION}. Download the new version from the release page"
+                            + (" (git pull, if you run it from source)." if not FROZEN else "."),
+                            "Open release page", lambda: webbrowser.open(info["page"]))
+
+    def run_update(self):
+        if self.t0 is not None and not self.stop_event.is_set():
+            return
+        info = self.update_info
+
+        def prog(done, total):
+            if total:
+                self.ui_q.put(("status", f"Downloading update {info['tag']}… {done * 100 // total}%"))
+
+        def run():
+            try:
+                install_update(info, prog)
+                self.ui_q.put(("status", "Installing update… the app restarts in a moment"))
+                self.ui_q.put(("quit", None))
+            except Exception as e:
+                self.ui_q.put(("status", f"Update failed: {e}"))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _ask_popup(self, title, text, ok_label, ok_cmd):
+        T, S = THEME, (lambda v: int(v * self.scale))
+        top = tk.Toplevel(self.root)
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.configure(bg=T["border"])
+        f = tk.Frame(top, bg=T["bg"]); f.pack(padx=1, pady=1)
+        tk.Label(f, text=title, bg=T["bg"], fg=T["text"], font=(FONT, 12, "bold"),
+                 anchor="w").pack(fill="x", padx=S(18), pady=(S(16), S(6)))
+        tk.Label(f, text=text, bg=T["bg"], fg=T["muted"], font=(FONT, 9), justify="left", anchor="w",
+                 wraplength=S(330)).pack(fill="x", padx=S(18))
+        row = tk.Frame(f, bg=T["bg"]); row.pack(fill="x", padx=S(18), pady=(S(16), S(16)))
+
+        def close(_=None):
+            top.destroy()
+
+        def go():
+            close()
+            ok_cmd()
+        Pill(row, ok_label, go, bg=T["text"], fg=T["bg"], hover="#ffffff", font_size=10, bold=True,
+             padx=14, pady=6).pack(side="right")
+        Pill(row, "Later", close, fg=T["text"], font_size=10, padx=14, pady=6).pack(side="right", padx=(0, S(8)))
+        top.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - top.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - top.winfo_reqheight()) // 3
+        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        top.bind("<Escape>", close)
+        self._update_popup = top
 
     VOICE_TEXT = ("Hello, this is my voice for the Meeting Copilot. I am speaking the way I would in a normal "
                   "conversation. Today we are talking about the project plan, the budget and the next steps.\n\n"
@@ -2892,6 +3126,19 @@ class App:
                     self.closable = True
                 elif kind == "closable":
                     self.closable = True              # ✕ now closes the window
+                elif kind == "update":
+                    info, manual = p
+                    if info:
+                        self.update_info = info
+                        if self.t0 is None or self.stop_event.is_set():
+                            self.offer_update()
+                        else:
+                            self.status.config(text=f"Update {info['tag']} available · ••• after the meeting")
+                    elif manual:
+                        self.status.config(text=f"Version {APP_VERSION} is up to date (or GitHub not reachable)")
+                elif kind == "quit":
+                    self._save_ui()
+                    self.root.destroy()
         except queue.Empty:
             pass
         if self.pending:
@@ -2909,13 +3156,27 @@ class Setup:
         self.S = S
         root.title(APP_NAME)
         root.configure(bg=T["bg"])
-        root.geometry(f"{S(470)}x{S(780)}+{S(80)}+{S(40)}")
-        root.minsize(S(430), S(680))
+        root.geometry(f"{S(500)}x{min(S(800), root.winfo_screenheight() - S(70))}+{S(80)}+{S(20)}")
+        root.minsize(S(440), S(720))
         self.cancel = threading.Event()
         self.q: queue.Queue = queue.Queue()
 
-        f = tk.Frame(root, bg=T["bg"])
-        f.pack(fill="both", expand=True, padx=S(24), pady=S(20))
+        # content scrolls (mouse wheel) when the screen is too small; the Start bar stays at the bottom
+        self.wrap = tk.Frame(root, bg=T["bg"]); self.wrap.pack(fill="both", expand=True)
+        self.bot = tk.Frame(self.wrap, bg=T["bg"])
+        self.bot.pack(side="bottom", fill="x", padx=S(24), pady=(S(8), S(16)))
+        cv = tk.Canvas(self.wrap, bg=T["bg"], highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        f = tk.Frame(cv, bg=T["bg"])
+        win = cv.create_window(S(24), S(16), window=f, anchor="nw")
+        f.bind("<Configure>", lambda e: cv.configure(scrollregion=(0, 0, e.width, e.height + S(24))))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width - S(48)))
+
+        def wheel(e):
+            if f.winfo_reqheight() + S(24) > cv.winfo_height():
+                cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        root.bind_all("<MouseWheel>", wheel)
+        self.canvas = cv
         self.f = f
         head = tk.Frame(f, bg=T["bg"]); head.pack(fill="x")
         self._logo = tk.PhotoImage(data=make_logo(S(34)))
@@ -2924,14 +3185,18 @@ class Setup:
 
         # speech model
         self._h(f, "Speech model")
+        self.speech = tk.StringVar(value=speech_mode())
+        srow = tk.Frame(f, bg=T["bg"]); srow.pack(fill="x")
+        for key, (name, desc) in SPEECH_MODES.items():
+            tk.Radiobutton(srow, text=name + (" (recommended)" if key == "cohere" else ""), value=key,
+                           variable=self.speech, command=self._refresh, bg=T["bg"], fg=T["text"],
+                           selectcolor=T["btn"], activebackground=T["bg"], activeforeground=T["text"],
+                           font=(FONT, 9), bd=0, highlightthickness=0).pack(side="left", padx=(0, S(14)))
         self.model_lbl = tk.Label(f, bg=T["bg"], fg=T["muted"], font=(FONT, 9), anchor="w", justify="left",
-                                  wraplength=S(400))
-        self.model_lbl.pack(fill="x")
+                                  wraplength=S(440))
+        self.model_lbl.pack(fill="x", pady=(S(4), 0))
         mrow = tk.Frame(f, bg=T["bg"]); mrow.pack(fill="x", pady=(S(6), 0))
-        self.dl_btn = Pill(mrow, "Parakeet Ultra (~700 MB, fast)", lambda: self.download(ULTRA_URL),
-                           tip="Download from Hugging Face · " + ULTRA_URL)
-        self.acc_btn = Pill(mrow, "Cohere Transcribe (~2.4 GB, most accurate)", lambda: self.download(ACCURATE_URL),
-                            tip="Download from Hugging Face · " + ACCURATE_URL)
+        self.dl_btn = Pill(mrow, "Download", self.download, tip="Download from Hugging Face (once)")
         self.bar = tk.Canvas(mrow, height=S(6), bg=T["btn"], highlightthickness=0)
 
         # speaker detection
@@ -2943,16 +3208,15 @@ class Setup:
                        activebackground=T["bg"], activeforeground=T["text"], font=(FONT, 9), bd=0,
                        highlightthickness=0).pack(anchor="w")
         self.diar_lbl = tk.Label(f, bg=T["bg"], fg=T["muted"], font=(FONT, 8), anchor="w", justify="left",
-                                 wraplength=S(400))
+                                 wraplength=S(440))
         self.diar_lbl.pack(fill="x", pady=(S(2), 0))
         self.diar_btn = Pill(f, "Download speaker model (~140 MB)", self.download_diar, tip=DIAR_URL)
 
         # AI assistant: Claude, OpenAI or none (transcript only)
         self._h(f, "AI assistant (optional)")
-        tk.Label(f, text="Do you have an API key for an AI like Claude or OpenAI? With a key you can ask "
-                         "questions during the meeting and get notes afterwards.",
+        tk.Label(f, text="With an API key you can ask questions during the meeting and get notes afterwards.",
                  bg=T["bg"], fg=T["muted"], font=(FONT, 9), anchor="w", justify="left",
-                 wraplength=S(400)).pack(fill="x")
+                 wraplength=S(440)).pack(fill="x")
         prow = tk.Frame(f, bg=T["bg"]); prow.pack(fill="x", pady=(S(6), 0))
         self.prov = tk.StringVar(value=ai_provider() or "")
         for val, text in (("claude", "Claude"), ("openai", "OpenAI"), ("none", "No key - transcript only")):
@@ -2961,7 +3225,7 @@ class Setup:
                            activeforeground=T["text"], font=(FONT, 9), bd=0, highlightthickness=0
                            ).pack(side="left", padx=(0, S(14)))
         self.key_lbl = tk.Label(f, bg=T["bg"], fg=T["muted"], font=(FONT, 9), anchor="w", justify="left",
-                                wraplength=S(400))
+                                wraplength=S(440))
         self.key_lbl.pack(fill="x", pady=(S(6), 0))
         krow = tk.Frame(f, bg=T["bg"]); krow.pack(fill="x", pady=(S(6), 0))
         self.key_entry = tk.Entry(krow, show="•", bg=T["btn"], fg=T["text"], bd=0, font=(FONT, 10),
@@ -2969,6 +3233,15 @@ class Setup:
                                   highlightbackground=T["border"], highlightcolor=T["muted"])
         self.key_btn = Pill(krow, "Save", self.save_key, tip="Checks the key and stores it for your Windows user")
         self.key_change = Pill(krow, "Change", self._show_key_entry, fg=T["muted"], font_size=8, padx=8, pady=2)
+        self.aim_row = tk.Frame(f, bg=T["bg"]); self.aim_row.pack(fill="x", pady=(S(6), 0))
+        tk.Label(self.aim_row, text="Model", bg=T["bg"], fg=T["faint"], font=(FONT, 8)).pack(side="left")
+        self.ai_model = tk.StringVar()
+        self.ai_label = tk.StringVar()
+        self.ai_menu = tk.OptionMenu(self.aim_row, self.ai_label, "")
+        self.ai_menu.config(bg=T["btn"], fg=T["text"], activebackground=T["btn_hover"], activeforeground=T["text"],
+                            bd=0, highlightthickness=0, font=(FONT, 9), anchor="w", relief="flat")
+        self.ai_menu["menu"].config(bg=T["btn"], fg=T["text"], activebackground=T["btn_hover"], font=(FONT, 9))
+        self.ai_menu.pack(side="left", fill="x", expand=True, padx=(S(8), 0))
 
         # meeting
         self._h(f, "Meeting")
@@ -2982,10 +3255,10 @@ class Setup:
                        bg=T["bg"], fg=T["muted"], selectcolor=T["btn"], activebackground=T["bg"],
                        activeforeground=T["text"], font=(FONT, 9), bd=0, highlightthickness=0).pack(
             anchor="w", pady=(S(8), 0))
-        tk.Label(f, text=f"Recordings, transcripts and notes are saved to:\n{args.out}", bg=T["bg"],
+        tk.Label(f, text=f"Saved to: {args.out}", bg=T["bg"],
                  fg=T["faint"], font=(FONT, 8), anchor="w", justify="left").pack(fill="x", pady=(S(10), 0))
 
-        bot = tk.Frame(f, bg=T["bg"]); bot.pack(side="bottom", fill="x")
+        bot = self.bot
         self.start_btn = Pill(bot, "Start meeting", self.start, bg=T["text"], fg=T["bg"], hover="#ffffff",
                               font_size=10, bold=True, padx=18, pady=8)
         self.start_btn.pack(side="right")
@@ -3003,7 +3276,7 @@ class Setup:
     # helpers
     def _h(self, parent, text):
         tk.Label(parent, text=text, bg=THEME["bg"], fg=THEME["title"], font=(FONT, 11), anchor="w").pack(
-            fill="x", pady=(self.S(18), self.S(4)))
+            fill="x", pady=(self.S(12), self.S(3)))
 
     def _entry(self, parent, label, value, browse=False):
         T, S = THEME, self.S
@@ -3031,6 +3304,7 @@ class Setup:
 
     def _prov_changed(self):
         p = self.prov.get()
+        self.ai_model.set("")
         self.key = get_api_key(p) if p in PROVIDERS else None
         self.key_entry.delete(0, "end")
         self.msg.config(text="")
@@ -3038,31 +3312,20 @@ class Setup:
 
     def _refresh(self):
         T = THEME
-        acc = find_accurate_model()
         busy = getattr(self, "_downloading", False)
-        if self.model_path or acc:
-            have = []
-            if self.model_path:
-                have.append("Parakeet Ultra" + (" (from Handy)" if "huggingface" in str(self.model_path) else ""))
-            if acc:
-                have.append("Cohere Transcribe")
-            self.model_lbl.config(text="✓  " + " + ".join(have) + " ready (runs locally)"
-                                  + ("" if acc or busy else "\nOptional: Cohere writes finished sentences "
-                                                            "with fewer errors (DE/EN)."), fg=T["me"])
-            self.dl_btn.pack_forget()
-            if not busy:
-                self.bar.pack_forget()
-                if acc:
-                    self.acc_btn.pack_forget()
-                else:
-                    self.acc_btn.pack(side="left")
-        elif not busy:
-            self.model_lbl.config(text="No speech model yet - download one (or both) from Hugging Face. Runs locally "
-                                       "afterwards; audio never leaves this PC.\nParakeet Ultra: fast live text. "
-                                       "Cohere: fewer errors, needs a bit more power.\nDownloads blocked? Put the "
-                                       ".gguf file into the models folder next to the app.", fg=T["muted"])
-            self.dl_btn.pack(side="left")
-            self.acc_btn.pack(side="left", padx=(self.S(8), 0))
+        mode = self.speech.get()
+        name, desc = SPEECH_MODES[mode]
+        missing = speech_missing(mode)
+        if not busy:
+            self.bar.pack_forget()
+            if not missing:
+                self.model_lbl.config(text=f"✓  {name} ready · runs locally, audio never leaves this PC", fg=T["me"])
+                self.dl_btn.pack_forget()
+            else:
+                size = " + ".join(sz for _, _, sz in missing)
+                self.model_lbl.config(text=f"{name}: {desc}. Downloaded once, then runs locally.", fg=T["muted"])
+                self.dl_btn.config(text=f"Download {' + '.join(n for n, _, _ in missing)} ({size})")
+                self.dl_btn.pack(side="left")
         if self.diar_path:
             self.diar_lbl.config(text="✓  Speaker model ready. In person: splits the room mic; online: splits the "
                                       "other participants.", fg=T["me"])
@@ -3073,6 +3336,19 @@ class Setup:
         p = self.prov.get()
         for w in (self.key_entry, self.key_btn, self.key_change):
             w.pack_forget()
+        if p in AI_MODELS:
+            opts = AI_MODELS[p]
+            if self.ai_model.get() not in opts:
+                saved = load_ui_settings().get(f"{p}_model")
+                self.ai_model.set(saved if saved in opts else next(iter(opts)))
+            menu = self.ai_menu["menu"]
+            menu.delete(0, "end")
+            for key, (label, _, _) in opts.items():
+                menu.add_command(label=label, command=lambda k=key: (self.ai_model.set(k), self._refresh()))
+            self.ai_label.set(opts[self.ai_model.get()][0])
+            self.aim_row.pack(fill="x", pady=(self.S(6), 0), after=self.key_entry.master)
+        else:
+            self.aim_row.pack_forget()
         if p in PROVIDERS:
             info = PROVIDERS[p]
             if self.key:
@@ -3092,18 +3368,23 @@ class Setup:
             self.key_lbl.config(text="Please choose one.", fg=T["muted"])
             self.ctx_box.pack_forget()
 
-    def download(self, url=ULTRA_URL):
+    def download(self):
+        """Download every model the chosen speech mode still needs, one after the other."""
         T = THEME
         if getattr(self, "_downloading", False):
             return
+        missing = speech_missing(self.speech.get())
+        if not missing:
+            return
         self._downloading = True
-        self.dl_btn.pack_forget(); self.acc_btn.pack_forget()
+        self.dl_btn.pack_forget()
         self.bar.pack(fill="x", expand=True, pady=(self.S(4), 0))
         self.model_lbl.config(text="Downloading… 0%", fg=T["muted"])
 
         def run():
             try:
-                path = download_ultra(lambda d, t: self.q.put(("prog", (d, t))), self.cancel, url=url)
+                for name, url, _ in missing:
+                    path = download_ultra(lambda d, t, n=name: self.q.put(("prog", (d, t, n))), self.cancel, url=url)
                 self.q.put(("model", path))
             except Exception as e:
                 self.q.put(("dlerr", str(e)))
@@ -3141,16 +3422,15 @@ class Setup:
             while True:
                 kind, p = self.q.get_nowait()
                 if kind == "prog":
-                    d, t = p
+                    d, t, n = p
                     pct = d / t if t else 0
-                    self.model_lbl.config(text=f"Downloading… {pct:.0%}  ({d / 1e6:.0f} / {t / 1e6:.0f} MB)")
+                    self.model_lbl.config(text=f"Downloading {n}… {pct:.0%}  ({d / 1e6:.0f} / {t / 1e6:.0f} MB)")
                     w = self.bar.winfo_width()
                     self.bar.delete("all")
                     self.bar.create_rectangle(0, 0, int(w * pct), self.S(6), fill=T["text"], width=0)
                 elif kind == "model":
                     self._downloading = False
-                    if "cohere" not in p.name.lower():
-                        self.model_path = p
+                    self.model_path = find_ultra_model()
                     self._refresh()
                 elif kind == "dprog":
                     d, t = p
@@ -3183,8 +3463,8 @@ class Setup:
 
     def start(self):
         global TRANSCRIPT_ONLY
-        if not self.model_path and not find_accurate_model():
-            self.msg.config(text="Download a speech model first.")
+        if speech_missing(self.speech.get()):
+            self.msg.config(text="Download the speech model first.")
             return
         prov = self.prov.get()
         if prov not in ("claude", "openai", "none"):
@@ -3193,7 +3473,9 @@ class Setup:
         if prov in PROVIDERS and not self.key:
             self.msg.config(text=f"Add your {PROVIDERS[prov]['label']} key first, or choose 'No key'.")
             return
-        save_ui_settings(ai_provider=prov)
+        save_ui_settings(ai_provider=prov, speech=self.speech.get())
+        if prov in AI_MODELS:
+            save_ui_settings(**{f"{prov}_model": self.ai_model.get()})
         TRANSCRIPT_ONLY = prov == "none"
         self.cancel.set()
         title = self.title_e.get().strip() or "Meeting"
@@ -3201,7 +3483,8 @@ class Setup:
         mic_only = self.mic_only.get()
         save_ui_settings(diarize=self.diarize.get())
         diarize = self.diarize.get() and bool(self.diar_path)
-        self.f.destroy()
+        self.root.unbind_all("<MouseWheel>")
+        self.wrap.destroy()
         self.root.protocol("WM_DELETE_WINDOW", lambda: None)
         self.on_start(title, ctx, mic_only, diarize)
 
@@ -3211,7 +3494,7 @@ class Setup:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Live meeting copilot (local Parakeet + Claude)")
+    ap = argparse.ArgumentParser(description=f"Meeting Copilot {APP_VERSION}: live transcription + optional AI assistant")
     ap.add_argument("--context", help="Folder with project files (.md .txt .docx .pdf)")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="Where to save audio, transcript & summary")
     ap.add_argument("--title", help="Meeting title for file names (skips the setup screen when all is ready)")

@@ -1,5 +1,5 @@
 r"""
-Builds a shareable Meeting Copilot package:  dist\Meeting Copilot\  +  dist\Meeting-Copilot-<date>.zip
+Builds a shareable Meeting Copilot package:  dist\Meeting Copilot\  +  dist\Meeting-Copilot-<version>.zip
 
     .venv\Scripts\python.exe build.py
 
@@ -8,6 +8,7 @@ One package for everyone. It contains no API key and no models: on first start t
 whether the user has a Claude or OpenAI key (or none: transcript only) and offers the model downloads.
 """
 import datetime as dt
+import re
 import shutil
 import struct
 import subprocess
@@ -60,7 +61,8 @@ def main():
 
     app_dir = DIST / NAME
     shutil.copy(HERE / "README.md", app_dir / "README.md")
-    zip_path = DIST / f"Meeting-Copilot-{dt.date.today():%Y-%m-%d}.zip"
+    version = re.search(r'APP_VERSION = "([^"]+)"', (HERE / "meeting_copilot.py").read_text(encoding="utf-8")).group(1)
+    zip_path = DIST / f"Meeting-Copilot-{version}.zip"   # upload to a GitHub release tagged v<version>
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for f in app_dir.rglob("*"):
             z.write(f, Path(NAME) / f.relative_to(app_dir))
