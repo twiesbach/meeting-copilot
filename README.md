@@ -23,7 +23,10 @@ voice filter, project folder as context, re-transcribe) is in the **•••** 
 **Speech model:** Cohere Transcribe (most accurate, default), Parakeet Ultra (faster, for PCs without a graphics chip)
 or both. **AI model:** a few tested Claude and OpenAI models. Change both under **•••**.
 
-**Updates:** the app checks GitHub for new versions and offers to install them with one click.
+**Meeting reminder:** when Teams, Zoom or Webex starts using your microphone and you are not recording, the app comes
+to the front and asks whether to record. Turn on **••• → Start with Windows** so it is always ready.
+
+**Updates:** the app checks GitHub for new versions and offers to install them with one click (packaged app).
 
 ## Run from source
 

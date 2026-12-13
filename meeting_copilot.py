@@ -251,7 +251,7 @@ SKIP_FOLDER_NAMES = {"alt", "alte", "altes", "backup", "backups", "tmp", "temp",
 
 def _is_skip_folder(name: str) -> bool:
     """True for (sub)folders like '!_OLD', '00_Archive', 'zu löschen', 'DELETE', 'alt'. Whole-word match,
-    so 'Stakeholder', 'Holding' or a DD folder '5.2.5 Backup & restore' are kept."""
+    so 'Stakeholder', 'Holding' or a folder '5.2.5 Backup & restore' are kept."""
     words = re.findall(r"[a-zäöüß]+", name.lower())
     if any(w in SKIP_FOLDER_WORDS or w.startswith(("archiv", "delete", "lösch", "loesch")) for w in words):
         return True
@@ -846,7 +846,8 @@ def check_api_key(key, provider="claude"):
 
 
 def _version(tag: str) -> tuple:
-    return tuple(int(x) for x in re.findall(r"\d+", tag)[:3]) or (0,)
+    nums = [int(x) for x in re.findall(r"\d+", tag.split("-")[0])[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
 
 
 def check_update():
@@ -895,18 +896,26 @@ def install_update(info, progress=lambda done, total: None):
         raise RuntimeError("the download contains no Meeting Copilot.exe")
     src = exes[0].parent
     script = APP_DATA / "update.cmd"
+    # ASCII only: cmd misreads non-ASCII bytes in batch files, so all paths (user names with umlauts!)
+    # come in as environment variables, which Windows passes on as Unicode
     script.write_text("\r\n".join([
         "@echo off",
         ":wait",
-        f'"%SystemRoot%\\System32\\tasklist.exe" /FI "PID eq {os.getpid()}" | "%SystemRoot%\\System32\\find.exe" "{os.getpid()}" >nul'
+        '"%SystemRoot%\\System32\\tasklist.exe" /FI "PID eq %MC_PID%" | "%SystemRoot%\\System32\\find.exe" "%MC_PID%" >nul'
         ' && ("%SystemRoot%\\System32\\ping.exe" -n 2 127.0.0.1 >nul & goto wait)',
-        f'"%SystemRoot%\\System32\\robocopy.exe" "{src / "_internal"}" "{app_dir / "_internal"}" /MIR /R:5 /W:1 >nul',
-        f'"%SystemRoot%\\System32\\robocopy.exe" "{src}" "{app_dir}" /E /XD "{src / "_internal"}" /R:5 /W:1 >nul',
-        f'start "" "{app_dir / "Meeting Copilot.exe"}"',
-        f'rmdir /s /q "{upd}"',
-    ]) + "\r\n", encoding="utf-8", newline="")
-    subprocess.Popen(["cmd", "/c", str(script)], close_fds=True,
-                     creationflags=0x08000000)   # CREATE_NO_WINDOW
+        '"%SystemRoot%\\System32\\robocopy.exe" "%MC_SRC%\\_internal" "%MC_DST%\\_internal" /MIR /R:5 /W:1 >nul',
+        '"%SystemRoot%\\System32\\robocopy.exe" "%MC_SRC%" "%MC_DST%" /E /XD "%MC_SRC%\\_internal" /R:5 /W:1 >nul',
+        'start "" "%MC_DST%\\Meeting Copilot.exe"',
+        'rmdir /s /q "%MC_UPD%"',
+    ]) + "\r\n", encoding="ascii", newline="")
+    cmd, env = update_command(script, src, app_dir, upd)
+    subprocess.Popen(cmd, env=env, close_fds=True, creationflags=0x08000000)   # CREATE_NO_WINDOW
+
+
+def update_command(script: Path, src: Path, app_dir: Path, upd: Path, pid=None):
+    env = {**os.environ, "MC_PID": str(pid or os.getpid()), "MC_SRC": str(src), "MC_DST": str(app_dir),
+           "MC_UPD": str(upd)}
+    return ["cmd", "/c", str(script)], env
 
 
 def shutil_rm(p: Path):
@@ -921,6 +930,85 @@ def app_folder_writable() -> bool:
         return True
     except OSError:
         return False
+
+
+# Meeting apps whose microphone use means "a call is running". Only these count: talking to another
+# app (a voice assistant, the browser, a recorder) never triggers the reminder.
+MEETING_APPS = {"msteams_": "Teams", "teams.exe": "Teams", "ms-teams.exe": "Teams", "zoom.exe": "Zoom",
+                "atmgr.exe": "Webex", "ciscocollabhost.exe": "Webex", "webexmta.exe": "Webex"}
+MIC_USAGE_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "MeetingCopilot"
+
+
+def meeting_in_call():
+    """Name of the meeting app that is using the microphone right now ('Teams', 'Zoom', 'Webex'), else None.
+    Windows keeps this per app (the same info as the mic icon in the taskbar); a running use has stop time 0."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    def in_use(root, sub):
+        try:
+            with winreg.OpenKey(root, sub) as k:
+                return winreg.QueryValueEx(k, "LastUsedTimeStop")[0] == 0 and \
+                    winreg.QueryValueEx(k, "LastUsedTimeStart")[0] > 0
+        except OSError:
+            return False
+
+    def app_of(name):
+        n = name.lower().rsplit("#", 1)[-1]
+        return next((label for key, label in MEETING_APPS.items() if n == key or (key.endswith("_") and n.startswith(key))), None)
+
+    for sub in (MIC_USAGE_KEY, MIC_USAGE_KEY + r"\NonPackaged"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub) as k:
+                i = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(k, i)
+                    except OSError:
+                        break
+                    i += 1
+                    label = app_of(name)
+                    if label and in_use(winreg.HKEY_CURRENT_USER, sub + "\\" + name):
+                        return label
+        except OSError:
+            continue
+    return None
+
+
+def _app_command(*extra) -> str:
+    exe = Path(sys.executable)
+    if FROZEN:
+        return f'"{exe}" ' + " ".join(extra)
+    pyw = exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
+    return f'"{pyw}" "{Path(__file__).resolve()}" ' + " ".join(extra)
+
+
+def autostart_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+            winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart(on: bool):
+    """Start with Windows, minimized and ready (only for this Windows user, no admin rights)."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, _app_command("--background"))
+        else:
+            try:
+                winreg.DeleteValue(k, AUTOSTART_NAME)
+            except OSError:
+                pass
 
 
 def ai_provider():
@@ -1658,8 +1746,9 @@ WAVE = ["ılıllı", "lıllıl", "ıllılı", "llıılı"]
 # ----------------------------------------------------------------------------- app
 class App:
     def __init__(self, root, context_folder, out_dir, title, mic_only, mic_name=None, speaker_name=None,
-                 diarize=False, armed=False):
-        """armed=True: open ready-to-go (models load in the background) and record when ◉ is pressed."""
+                 diarize=False, armed=False, background=False):
+        """armed=True: open ready-to-go (models load in the background) and record when ◉ is pressed.
+        background=True: start minimized (start with Windows) and wait for a meeting."""
         # transcript only: no AI service is ever contacted
         self.ai = None if TRANSCRIPT_ONLY else AI(ai_provider())
         self.context_text = ""
@@ -1927,6 +2016,11 @@ class App:
         threading.Thread(target=self._preload, daemon=True).start()
         if os.environ.get("COPILOT_NO_UPDATE") != "1":
             root.after(4000, self.check_updates)
+        self._call_seen = None                            # meeting app we already reminded about
+        if os.environ.get("COPILOT_NO_DETECT") != "1":
+            root.after(3000, self._watch_meetings)
+        if background:
+            root.after(300, self._minimize)
         if not self.armed:
             self.start_recording()
         if context_folder and not TRANSCRIPT_ONLY:
@@ -1966,6 +2060,11 @@ class App:
         m.add_command(label=("✓ " if load_ui_settings().get("diarize", True) else "    ")
                       + "Speaker detection (next meeting)", command=lambda: save_ui_settings(
                           diarize=not load_ui_settings().get("diarize", True)))
+        m.add_command(label=("✓ " if load_ui_settings().get("meeting_detect", True) else "    ")
+                      + "Remind me when a Teams/Zoom/Webex call starts", command=self.toggle_meeting_detect)
+        if sys.platform == "win32":
+            m.add_command(label=("✓ " if autostart_enabled() else "    ") + "Start with Windows (minimized)",
+                          command=self.toggle_autostart)
         m.add_separator()
         prov = ai_provider()
         m.add_command(label=("AI assistant: off (transcript only) - add a key…" if TRANSCRIPT_ONLY else
@@ -2108,6 +2207,86 @@ class App:
                 self._dl_running = False
         threading.Thread(target=run, daemon=True).start()
 
+    # --- meeting reminder
+    def _hwnd(self):
+        return ctypes.windll.user32.GetParent(self.root.winfo_id())
+
+    def _minimize(self):
+        try:
+            ctypes.windll.user32.ShowWindow(self._hwnd(), 6)            # SW_MINIMIZE (frameless: not via Tk)
+        except Exception as e:
+            print(f"[ui] minimize failed: {e}")
+
+    def _bring_to_front(self):
+        try:
+            hwnd = self._hwnd()
+            ctypes.windll.user32.ShowWindow(hwnd, 9)                    # SW_RESTORE
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        if not self.pinned:
+            self.root.after(1500, lambda: self.root.attributes("-topmost", False))
+
+    def _watch_meetings(self):
+        """Every few seconds: is Teams/Zoom/Webex using the mic while we are not recording? Then remind once per call."""
+        try:
+            on = load_ui_settings().get("meeting_detect", True)
+            app = meeting_in_call() if on else None
+            recording = self.t0 is not None and not self.stop_event.is_set()
+            if not app:
+                self._call_seen = None
+                pop = getattr(self, "_remind_popup", None)
+                if pop is not None and pop.winfo_exists():
+                    pop.destroy()                                         # call is over: drop the reminder
+            elif recording:
+                self._call_seen = app
+            elif not self.armed and not self.closable:
+                pass                                                      # last meeting still finishing: ask after
+            elif app != self._call_seen:
+                self._call_seen = app
+                print(f"[detect] {app} call without recording")
+                self._bring_to_front()
+                self._ask_popup(f"{app} meeting detected",
+                                "Start recording this meeting? Remember to tell the participants.",
+                                "Record", lambda: self._record_from_reminder(app), cancel="Not now")
+                self._remind_popup = self._update_popup
+        except Exception as e:
+            print(f"[detect] {e}")
+        self.root.after(4000, self._watch_meetings)
+
+    def _record_from_reminder(self, app):
+        if self.t0 is not None and not self.stop_event.is_set():
+            return
+        if self.armed:
+            if self.mic_only:
+                self._toggle_mode()                                       # a call is online
+            self.title = f"{app} meeting"
+            self.start_recording()
+            return
+        if not self.closable:                                             # still finishing the last meeting
+            self._call_seen = None                                        # -> the reminder comes back afterwards
+            return
+        import subprocess                                                 # last meeting done: fresh window, recording
+        self._save_ui()
+        cmd = [sys.executable] + ([] if FROZEN else [str(Path(__file__).resolve())]) + \
+              ["--restart", "--title", f"{app} meeting", "--out", str(self.out_dir)]
+        subprocess.Popen(cmd, close_fds=True)
+        self.root.destroy()
+
+    def toggle_meeting_detect(self):
+        on = not load_ui_settings().get("meeting_detect", True)
+        save_ui_settings(meeting_detect=on)
+        self.status.config(text="Meeting reminder on" if on else "Meeting reminder off")
+
+    def toggle_autostart(self):
+        try:
+            set_autostart(not autostart_enabled())
+            self.status.config(text="Starts with Windows (minimized)" if autostart_enabled() else "No autostart")
+        except OSError as e:
+            self.status.config(text=f"Autostart failed: {e}")
+
     # --- updates
     def check_updates(self, manual=False):
         """Ask GitHub for a newer release (automatically at most once a day)."""
@@ -2158,8 +2337,11 @@ class App:
                 self.ui_q.put(("status", f"Update failed: {e}"))
         threading.Thread(target=run, daemon=True).start()
 
-    def _ask_popup(self, title, text, ok_label, ok_cmd):
+    def _ask_popup(self, title, text, ok_label, ok_cmd, cancel="Later"):
         T, S = THEME, (lambda v: int(v * self.scale))
+        old = getattr(self, "_update_popup", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
         top = tk.Toplevel(self.root)
         top.overrideredirect(True)
         top.attributes("-topmost", True)
@@ -2179,12 +2361,13 @@ class App:
             ok_cmd()
         Pill(row, ok_label, go, bg=T["text"], fg=T["bg"], hover="#ffffff", font_size=10, bold=True,
              padx=14, pady=6).pack(side="right")
-        Pill(row, "Later", close, fg=T["text"], font_size=10, padx=14, pady=6).pack(side="right", padx=(0, S(8)))
+        Pill(row, cancel, close, fg=T["text"], font_size=10, padx=14, pady=6).pack(side="right", padx=(0, S(8)))
         top.update_idletasks()
         x = self.root.winfo_rootx() + (self.root.winfo_width() - top.winfo_reqwidth()) // 2
         y = self.root.winfo_rooty() + (self.root.winfo_height() - top.winfo_reqheight()) // 3
         top.geometry(f"+{max(0, x)}+{max(0, y)}")
         top.bind("<Escape>", close)
+        top.lift()
         self._update_popup = top
 
     VOICE_TEXT = ("Hello, this is my voice for the Meeting Copilot. I am speaking the way I would in a normal "
@@ -3505,6 +3688,8 @@ def main():
     ap.add_argument("--no-ai", action="store_true", help="Transcript only for this run (no AI assistant)")
     ap.add_argument("--setup", action="store_true", help="Show the setup screen (model, key, speaker detection)")
     ap.add_argument("--list-devices", action="store_true", help="List audio devices and exit")
+    ap.add_argument("--background", action="store_true", help="Start minimized and wait for a meeting (autostart)")
+    ap.add_argument("--restart", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--retranscribe", metavar="WAV", help="Re-transcribe a saved meeting (give one of its _audio_*.wav files)")
     args = ap.parse_args()
 
@@ -3545,18 +3730,34 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MeetingCopilot.App")
         except Exception:
             pass
+        # one window at a time: a second start (e.g. autostart + double-click) brings the first one forward
+        global _INSTANCE_MUTEX
+        _INSTANCE_MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "MeetingCopilot.SingleInstance")
+        if ctypes.windll.kernel32.GetLastError() == 183:                  # ERROR_ALREADY_EXISTS
+            if args.restart or args.setup:                                # handed over by the old window: wait for it
+                ctypes.windll.kernel32.WaitForSingleObject(_INSTANCE_MUTEX, 15000)
+            else:
+                hwnd = ctypes.windll.user32.FindWindowW("TkTopLevel", APP_NAME)
+                if hwnd:
+                    ctypes.windll.user32.ShowWindow(hwnd, 9)
+                    ctypes.windll.user32.SetForegroundWindow(hwnd)
+                print("[start] already running")
+                return
+        else:
+            ctypes.windll.kernel32.WaitForSingleObject(_INSTANCE_MUTEX, 0)  # own it until this process ends
 
     root = tk.Tk()
     root.iconphoto(True, *[tk.PhotoImage(data=make_logo(n)) for n in (256, 64, 48, 32, 16)])
     set_window_icon(root)
 
-    def launch(title, context, mic_only, diarize=None, armed=False):
+    def launch(title, context, mic_only, diarize=None, armed=False, background=False):
         if diarize is None:
             diarize = load_ui_settings().get("diarize", True) and bool(find_diar_model())
         diarize = diarize and not args.no_speakers
         save_ui_settings(mic_only=mic_only)
         print(f"[open] {title}" + (" · speaker detection" if diarize else ""))
-        App(root, context, args.out, title, mic_only, args.mic, args.speaker, diarize=diarize, armed=armed)
+        App(root, context, args.out, title, mic_only, args.mic, args.speaker, diarize=diarize, armed=armed,
+            background=background)
 
     global TRANSCRIPT_ONLY
     prov = ai_provider()
@@ -3567,7 +3768,8 @@ def main():
     if args.title and ready:                       # scripted start: record right away
         launch(args.title, args.context, args.mic_only)
     elif ready and not args.setup:                 # normal start: overlay opens ready, ◉ records
-        launch("Meeting", args.context, args.mic_only or load_ui_settings().get("mic_only", False), armed=True)
+        launch("Meeting", args.context, args.mic_only or load_ui_settings().get("mic_only", False), armed=True,
+               background=args.background)
     else:
         Setup(root, args, launch)
     root.mainloop()
