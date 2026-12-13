@@ -54,7 +54,6 @@ UPDATE_REPO = "twiesbach/meeting-copilot"     # GitHub releases are checked for 
 SPEECH_MODES = {
     "cohere": ("Cohere Transcribe", "most accurate, ~2.4 GB"),
     "parakeet": ("Parakeet Ultra", "fast and light, ~700 MB, best for PCs without a graphics chip"),
-    "both": ("Both", "Parakeet for the live text, Cohere for finished sentences, ~3.1 GB"),
 }
 # AI models per provider: key -> (label, live model, notes model). Settings key "<provider>_model".
 AI_MODELS = {
@@ -199,6 +198,9 @@ THEME = {                    # graphite, like Plaud/Cluely-style overlays
     "live": "#a2a2a2",
     "flag": "#f0c75e",
     "danger": "#e5484d",
+    "card": "#2c2c2c",       # setup sections
+    "field": "#363636",      # inputs / dropdowns on cards
+    "field_hover": "#404040",
 }
 FONT = "Segoe UI"
 ALPHA_STEPS = [1.0, 0.94, 0.88, 0.8]
@@ -466,6 +468,8 @@ def find_accurate_model():
 def speech_mode() -> str:
     """'cohere' / 'parakeet' / 'both' (settings "speech"; env COPILOT_SPEECH overrides)."""
     m = os.environ.get("COPILOT_SPEECH") or load_ui_settings().get("speech")
+    if m == "both":
+        return "cohere"                                   # older setting: one model is enough
     if m in SPEECH_MODES:
         return m
     return "parakeet" if load_ui_settings().get("accurate", True) is False else "cohere"
@@ -475,9 +479,9 @@ def speech_missing(mode=None) -> list:
     """[(name, url, size)] of models the chosen speech mode still needs."""
     mode = mode or speech_mode()
     need = []
-    if mode in ("parakeet", "both") and not find_ultra_model():
+    if mode == "parakeet" and not find_ultra_model():
         need.append(("Parakeet Ultra", ULTRA_URL, "~700 MB"))
-    if mode in ("cohere", "both") and not find_accurate_model():
+    if mode == "cohere" and not find_accurate_model():
         need.append(("Cohere Transcribe", ACCURATE_URL, "~2.4 GB"))
     return need
 
@@ -1719,6 +1723,110 @@ class Pill(tk.Label):
             Tooltip([self], tip)
 
 
+class Dropdown(tk.Frame):
+    """Themed dropdown bound to a StringVar that holds the chosen key; shows the label, click opens a menu."""
+
+    def __init__(self, master, var, options, command=None, placeholder="Choose…", scale=1.0, bg=None):
+        T = THEME
+        super().__init__(master, bg=T["border"], cursor="hand2")
+        self.var, self.command, self.placeholder = var, command, placeholder
+        self.inner = tk.Frame(self, bg=T["field"]); self.inner.pack(fill="both", expand=True, padx=1, pady=1)
+        self.lbl = tk.Label(self.inner, bg=T["field"], fg=T["text"], font=(FONT, 9), anchor="w",
+                            padx=int(10 * scale), pady=int(6 * scale))
+        self.lbl.pack(side="left", fill="x", expand=True)
+        self.arrow = tk.Label(self.inner, text="▾", bg=T["field"], fg=T["muted"], font=(FONT, 10), padx=int(10 * scale))
+        self.arrow.pack(side="right")
+        self.menu = tk.Menu(self, tearoff=0, bg=T["field"], fg=T["text"], activebackground=T["field_hover"],
+                            activeforeground=T["text"], font=(FONT, 9), bd=0)
+        for w in (self.inner, self.lbl, self.arrow):
+            w.bind("<Button-1>", self._open)
+            w.bind("<Enter>", lambda e: self._paint(T["field_hover"]))
+            w.bind("<Leave>", lambda e: self._paint(T["field"]))
+        self.set_options(options)
+        var.trace_add("write", lambda *a: self._show())
+
+    def _paint(self, c):
+        for w in (self.inner, self.lbl, self.arrow):
+            w.config(bg=c)
+
+    def set_options(self, options):
+        self.options = list(options)
+        self.menu.delete(0, "end")
+        for key, label in self.options:
+            self.menu.add_command(label="  " + label + "  ", command=lambda k=key: self._pick(k))
+        self._show()
+
+    def _pick(self, key):
+        self.var.set(key)
+        if self.command:
+            self.command()
+
+    def _show(self):
+        label = dict(self.options).get(self.var.get())
+        self.lbl.config(text=label or self.placeholder, fg=THEME["text"] if label else THEME["faint"])
+
+    def _open(self, e=None):
+        self.menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+
+
+NOTES_HELP = ("These instructions tell the AI how to write the meeting notes: language, sections, length, tone, "
+              "names of your team. The transcript is added automatically. Keep the first output line "
+              "<!-- filename: Topic --> if you want the file name to follow the topic.")
+
+
+def notes_custom() -> bool:
+    return (APP_DATA / "notes_prompt.md").exists()
+
+
+def notes_editor(root, scale=1.0, on_done=None):
+    """Window to edit the meeting-notes instructions (saved as notes_prompt.md; 'Reset' goes back to the default)."""
+    T, S = THEME, (lambda v: int(v * scale))
+    top = tk.Toplevel(root)
+    top.title("Meeting notes instructions")
+    top.configure(bg=T["bg"])
+    top.geometry(f"{S(620)}x{S(560)}")
+    top.transient(root)
+    set_window_icon(top)
+    tk.Label(top, text="How should notes be written?", bg=T["bg"], fg=T["text"], font=(FONT, 13),
+             anchor="w").pack(fill="x", padx=S(18), pady=(S(16), S(4)))
+    tk.Label(top, text=NOTES_HELP, bg=T["bg"], fg=T["muted"], font=(FONT, 9), anchor="w", justify="left",
+             wraplength=S(580)).pack(fill="x", padx=S(18))
+    row = tk.Frame(top, bg=T["bg"]); row.pack(side="bottom", fill="x", padx=S(18), pady=S(14))
+    box = tk.Frame(top, bg=T["border"]); box.pack(fill="both", expand=True, padx=S(18), pady=(S(10), 0))
+    txt = tk.Text(box, bg=T["field"], fg=T["text"], insertbackground=T["text"], font=("Consolas", 9), wrap="word",
+                  bd=0, padx=S(10), pady=S(8), undo=True)
+    sb = tk.Scrollbar(box, command=txt.yview); txt.config(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y"); txt.pack(fill="both", expand=True, padx=1, pady=1)
+    txt.insert("1.0", _local_text("notes_prompt.md") or SUMMARY_SYSTEM)
+    state = tk.Label(row, bg=T["bg"], fg=T["faint"], font=(FONT, 8),
+                     text="Custom instructions" if notes_custom() else "Default instructions")
+    state.pack(side="left")
+
+    def done():
+        top.destroy()
+        if on_done:
+            on_done()
+
+    def save():
+        text = txt.get("1.0", "end").strip()
+        APP_DATA.mkdir(parents=True, exist_ok=True)
+        if not text or text == SUMMARY_SYSTEM.strip():
+            (APP_DATA / "notes_prompt.md").unlink(missing_ok=True)
+        else:
+            (APP_DATA / "notes_prompt.md").write_text(text + "\n", encoding="utf-8")
+        done()
+
+    def reset():
+        txt.delete("1.0", "end"); txt.insert("1.0", SUMMARY_SYSTEM)
+        state.config(text="Default instructions (save to apply)")
+    Pill(row, "Save", save, bg=T["text"], fg=T["bg"], hover="#ffffff", bold=True, padx=16, pady=6).pack(side="right")
+    Pill(row, "Cancel", done, padx=14, pady=6).pack(side="right", padx=(0, S(8)))
+    Pill(row, "Reset to default", reset, fg=T["muted"], padx=10, pady=6).pack(side="right", padx=(0, S(8)))
+    top.protocol("WM_DELETE_WINDOW", done)
+    top.focus_force()
+    return top
+
+
 class IconBtn(tk.Frame):
     """Square outlined button like the Plaud toolbar."""
 
@@ -2041,6 +2149,8 @@ class App:
         if not TRANSCRIPT_ONLY:
             m.add_command(label="Load project folder (context)…", command=self.load_context_folder)
             m.add_command(label="Show loaded context files", command=self.show_context)
+            m.add_command(label="Meeting notes instructions…" + ("  (custom)" if notes_custom() else ""),
+                          command=lambda: notes_editor(self.root, self.scale))
         m.add_command(label="Copy transcript", command=self.copy_transcript)
         recording = self.t0 is not None and not self.stop_event.is_set()
         if self.devices:
@@ -3330,7 +3440,7 @@ class App:
 
 
 class Setup:
-    """First screen: speech model, API key, meeting title, optional project folder -> Start."""
+    """First screen: speech model, speaker detection, AI assistant (+ notes style), meeting -> Start."""
 
     def __init__(self, root, args, on_start):
         T, self.root, self.args, self.on_start = THEME, root, args, on_start
@@ -3339,114 +3449,99 @@ class Setup:
         self.S = S
         root.title(APP_NAME)
         root.configure(bg=T["bg"])
-        root.geometry(f"{S(500)}x{min(S(800), root.winfo_screenheight() - S(70))}+{S(80)}+{S(20)}")
-        root.minsize(S(440), S(720))
+        root.geometry(f"{S(520)}x{min(S(820), root.winfo_screenheight() - S(70))}+{S(80)}+{S(20)}")
+        root.minsize(S(460), S(560))
         self.cancel = threading.Event()
         self.q: queue.Queue = queue.Queue()
+        st = load_ui_settings()
 
         # content scrolls (mouse wheel) when the screen is too small; the Start bar stays at the bottom
         self.wrap = tk.Frame(root, bg=T["bg"]); self.wrap.pack(fill="both", expand=True)
         self.bot = tk.Frame(self.wrap, bg=T["bg"])
-        self.bot.pack(side="bottom", fill="x", padx=S(24), pady=(S(8), S(16)))
+        self.bot.pack(side="bottom", fill="x", padx=S(22), pady=(S(8), S(16)))
         cv = tk.Canvas(self.wrap, bg=T["bg"], highlightthickness=0, bd=0)
         cv.pack(fill="both", expand=True)
         f = tk.Frame(cv, bg=T["bg"])
-        win = cv.create_window(S(24), S(16), window=f, anchor="nw")
+        win = cv.create_window(S(22), S(16), window=f, anchor="nw")
         f.bind("<Configure>", lambda e: cv.configure(scrollregion=(0, 0, e.width, e.height + S(24))))
-        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width - S(48)))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width - S(44)))
 
         def wheel(e):
             if f.winfo_reqheight() + S(24) > cv.winfo_height():
                 cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
         root.bind_all("<MouseWheel>", wheel)
-        self.canvas = cv
-        self.f = f
-        head = tk.Frame(f, bg=T["bg"]); head.pack(fill="x")
-        self._logo = tk.PhotoImage(data=make_logo(S(34)))
+        self.canvas, self.f = cv, f
+
+        head = tk.Frame(f, bg=T["bg"]); head.pack(fill="x", pady=(0, S(4)))
+        self._logo = tk.PhotoImage(data=make_logo(S(38)))
         tk.Label(head, image=self._logo, bg=T["bg"]).pack(side="left")
-        tk.Label(head, text=APP_NAME, bg=T["bg"], fg=T["text"], font=(FONT, 16)).pack(side="left", padx=S(10))
+        ht = tk.Frame(head, bg=T["bg"]); ht.pack(side="left", padx=S(12))
+        tk.Label(ht, text=APP_NAME, bg=T["bg"], fg=T["text"], font=(FONT, 16), anchor="w").pack(fill="x")
+        tk.Label(ht, text="Set up once. Everything can be changed later under •••.", bg=T["bg"], fg=T["faint"],
+                 font=(FONT, 9), anchor="w").pack(fill="x")
 
-        # speech model
-        self._h(f, "Speech model")
+        # --- transcription
+        c = self._card(f, "Transcription", "Runs on this PC. Audio never leaves it.")
         self.speech = tk.StringVar(value=speech_mode())
-        srow = tk.Frame(f, bg=T["bg"]); srow.pack(fill="x")
-        for key, (name, desc) in SPEECH_MODES.items():
-            tk.Radiobutton(srow, text=name + (" (recommended)" if key == "cohere" else ""), value=key,
-                           variable=self.speech, command=self._refresh, bg=T["bg"], fg=T["text"],
-                           selectcolor=T["btn"], activebackground=T["bg"], activeforeground=T["text"],
-                           font=(FONT, 9), bd=0, highlightthickness=0).pack(side="left", padx=(0, S(14)))
-        self.model_lbl = tk.Label(f, bg=T["bg"], fg=T["muted"], font=(FONT, 9), anchor="w", justify="left",
-                                  wraplength=S(440))
-        self.model_lbl.pack(fill="x", pady=(S(4), 0))
-        mrow = tk.Frame(f, bg=T["bg"]); mrow.pack(fill="x", pady=(S(6), 0))
-        self.dl_btn = Pill(mrow, "Download", self.download, tip="Download from Hugging Face (once)")
-        self.bar = tk.Canvas(mrow, height=S(6), bg=T["btn"], highlightthickness=0)
+        self._dropdown(c, "Speech model", self.speech,
+                       [(k, f"{n}  ·  {d}") for k, (n, d) in SPEECH_MODES.items()], self._refresh)
+        self.model_lbl = self._note(c)
+        mrow = tk.Frame(c, bg=T["card"]); mrow.pack(fill="x")
+        self.dl_btn = Pill(mrow, "Download", self.download, bg=T["field"], hover=T["field_hover"],
+                           tip="Downloaded once from Hugging Face")
+        self.bar = tk.Canvas(mrow, height=S(6), bg=T["field"], highlightthickness=0)
+        self.diar_var = tk.StringVar(value="on" if st.get("diarize", True) else "off")
+        self._dropdown(c, "Speakers", self.diar_var,
+                       [("on", "Tell speakers apart (up to 4 voices)"), ("off", "Off")], self._refresh)
+        self.diar_lbl = self._note(c)
+        self.diar_btn = Pill(c, "Download speaker model (~140 MB)", self.download_diar, bg=T["field"],
+                             hover=T["field_hover"], tip=DIAR_URL)
 
-        # speaker detection
-        self._h(f, "Speaker detection")
-        drow = tk.Frame(f, bg=T["bg"]); drow.pack(fill="x")
-        self.diarize = tk.BooleanVar(value=load_ui_settings().get("diarize", True))
-        tk.Checkbutton(drow, text="Tell speakers apart (up to 4 voices, click a label to name it)",
-                       variable=self.diarize, bg=T["bg"], fg=T["muted"], selectcolor=T["btn"],
-                       activebackground=T["bg"], activeforeground=T["text"], font=(FONT, 9), bd=0,
-                       highlightthickness=0).pack(anchor="w")
-        self.diar_lbl = tk.Label(f, bg=T["bg"], fg=T["muted"], font=(FONT, 8), anchor="w", justify="left",
-                                 wraplength=S(440))
-        self.diar_lbl.pack(fill="x", pady=(S(2), 0))
-        self.diar_btn = Pill(f, "Download speaker model (~140 MB)", self.download_diar, tip=DIAR_URL)
-
-        # AI assistant: Claude, OpenAI or none (transcript only)
-        self._h(f, "AI assistant (optional)")
-        tk.Label(f, text="With an API key you can ask questions during the meeting and get notes afterwards.",
-                 bg=T["bg"], fg=T["muted"], font=(FONT, 9), anchor="w", justify="left",
-                 wraplength=S(440)).pack(fill="x")
-        prow = tk.Frame(f, bg=T["bg"]); prow.pack(fill="x", pady=(S(6), 0))
+        # --- AI assistant
+        c = self._card(f, "AI assistant", "Optional: questions during the meeting and notes afterwards.")
+        self.ai_card = c
         self.prov = tk.StringVar(value=ai_provider() or "")
-        for val, text in (("claude", "Claude"), ("openai", "OpenAI"), ("none", "No key - transcript only")):
-            tk.Radiobutton(prow, text=text, value=val, variable=self.prov, command=self._prov_changed,
-                           bg=T["bg"], fg=T["text"], selectcolor=T["btn"], activebackground=T["bg"],
-                           activeforeground=T["text"], font=(FONT, 9), bd=0, highlightthickness=0
-                           ).pack(side="left", padx=(0, S(14)))
-        self.key_lbl = tk.Label(f, bg=T["bg"], fg=T["muted"], font=(FONT, 9), anchor="w", justify="left",
-                                wraplength=S(440))
-        self.key_lbl.pack(fill="x", pady=(S(6), 0))
-        krow = tk.Frame(f, bg=T["bg"]); krow.pack(fill="x", pady=(S(6), 0))
-        self.key_entry = tk.Entry(krow, show="•", bg=T["btn"], fg=T["text"], bd=0, font=(FONT, 10),
+        self._dropdown(c, "Provider", self.prov, [("claude", "Claude (Anthropic)"), ("openai", "OpenAI"),
+                                                  ("none", "None  ·  transcript only, nothing is sent")],
+                       self._prov_changed, placeholder="Choose…")
+        self.key_lbl = self._note(c)
+        krow = tk.Frame(c, bg=T["card"]); krow.pack(fill="x")
+        self.key_row = krow
+        self.key_entry = tk.Entry(krow, show="•", bg=T["field"], fg=T["text"], bd=0, font=(FONT, 10),
                                   insertbackground=T["text"], highlightthickness=1,
                                   highlightbackground=T["border"], highlightcolor=T["muted"])
-        self.key_btn = Pill(krow, "Save", self.save_key, tip="Checks the key and stores it for your Windows user")
-        self.key_change = Pill(krow, "Change", self._show_key_entry, fg=T["muted"], font_size=8, padx=8, pady=2)
-        self.aim_row = tk.Frame(f, bg=T["bg"]); self.aim_row.pack(fill="x", pady=(S(6), 0))
-        tk.Label(self.aim_row, text="Model", bg=T["bg"], fg=T["faint"], font=(FONT, 8)).pack(side="left")
+        self.key_btn = Pill(krow, "Save key", self.save_key, bg=T["field"], hover=T["field_hover"],
+                            tip="Checks the key and stores it for your Windows user")
+        self.key_change = Pill(krow, "Change key", self._show_key_entry, bg=T["field"], hover=T["field_hover"],
+                               fg=T["muted"], font_size=8, padx=8, pady=3)
         self.ai_model = tk.StringVar()
-        self.ai_label = tk.StringVar()
-        self.ai_menu = tk.OptionMenu(self.aim_row, self.ai_label, "")
-        self.ai_menu.config(bg=T["btn"], fg=T["text"], activebackground=T["btn_hover"], activeforeground=T["text"],
-                            bd=0, highlightthickness=0, font=(FONT, 9), anchor="w", relief="flat")
-        self.ai_menu["menu"].config(bg=T["btn"], fg=T["text"], activebackground=T["btn_hover"], font=(FONT, 9))
-        self.ai_menu.pack(side="left", fill="x", expand=True, padx=(S(8), 0))
+        self.aim_row = self._dropdown(c, "Model", self.ai_model, [], None)
+        self.notes_var = tk.StringVar(value="custom" if notes_custom() else "default")
+        self.notes_row = self._dropdown(c, "Notes style", self.notes_var,
+                                        [("default", "Default  ·  summary, topics, next steps"),
+                                         ("custom", "Custom instructions…")], self._notes_changed)
+        self.notes_edit = Pill(self.notes_row, "Edit…", self._edit_notes, bg=T["field"], hover=T["field_hover"],
+                               padx=10, pady=5)
+        self.notes_edit.pack(side="right", padx=(S(6), 0))
 
-        # meeting
-        self._h(f, "Meeting")
-        self.title_e = self._entry(f, "Title (used for file names)", args.title or "Meeting")
-        self.ctx_box = tk.Frame(f, bg=T["bg"]); self.ctx_box.pack(fill="x")   # hidden without an AI
-        self.ctx_e = self._entry(self.ctx_box,
-                                 "Project folder for context (optional: .pdf .docx .md .txt)", args.context or "",
-                                 browse=True)
-        self.mic_only = tk.BooleanVar(value=args.mic_only or load_ui_settings().get("mic_only", False))
-        tk.Checkbutton(f, text="In-person meeting (record my microphone only)", variable=self.mic_only,
-                       bg=T["bg"], fg=T["muted"], selectcolor=T["btn"], activebackground=T["bg"],
-                       activeforeground=T["text"], font=(FONT, 9), bd=0, highlightthickness=0).pack(
-            anchor="w", pady=(S(8), 0))
-        tk.Label(f, text=f"Saved to: {args.out}", bg=T["bg"],
-                 fg=T["faint"], font=(FONT, 8), anchor="w", justify="left").pack(fill="x", pady=(S(10), 0))
+        # --- meeting
+        c = self._card(f, "Meeting")
+        self.title_e = self._entry(c, "Title", args.title or "Meeting")
+        self.type_var = tk.StringVar(value="inperson" if (args.mic_only or st.get("mic_only", False)) else "online")
+        self.type_var_row = self._dropdown(c, "Type", self.type_var,
+                                           [("online", "Online  ·  Teams, Zoom, … (mic + meeting audio)"),
+                                            ("inperson", "In person  ·  my microphone only")], None)
+        self.ctx_box = tk.Frame(c, bg=T["card"]); self.ctx_box.pack(fill="x")   # hidden without an AI
+        self.ctx_e = self._entry(self.ctx_box, "Context", args.context or "", browse=True)
+        tk.Label(c, text=f"Saved to {args.out}", bg=T["card"], fg=T["faint"], font=(FONT, 8), anchor="w",
+                 justify="left", wraplength=S(420)).pack(fill="x", padx=(S(84), 0), pady=(S(4), 0))
 
         bot = self.bot
         self.start_btn = Pill(bot, "Start meeting", self.start, bg=T["text"], fg=T["bg"], hover="#ffffff",
                               font_size=10, bold=True, padx=18, pady=8)
         self.start_btn.pack(side="right")
         self.msg = tk.Label(bot, bg=T["bg"], fg=T["danger"], font=(FONT, 8), anchor="w", justify="left",
-                            wraplength=S(260))
+                            wraplength=S(280))
         self.msg.pack(side="left", fill="x", expand=True)
 
         self.model_path = find_ultra_model()
@@ -3457,18 +3552,45 @@ class Setup:
         root.after(100, self._pump)
 
     # helpers
-    def _h(self, parent, text):
-        tk.Label(parent, text=text, bg=THEME["bg"], fg=THEME["title"], font=(FONT, 11), anchor="w").pack(
-            fill="x", pady=(self.S(12), self.S(3)))
-
-    def _entry(self, parent, label, value, browse=False):
+    def _card(self, parent, title, sub=None):
         T, S = THEME, self.S
-        tk.Label(parent, text=label, bg=T["bg"], fg=T["faint"], font=(FONT, 8), anchor="w").pack(fill="x", pady=(S(4), S(2)))
-        row = tk.Frame(parent, bg=T["bg"]); row.pack(fill="x")
-        e = tk.Entry(row, bg=T["btn"], fg=T["text"], bd=0, font=(FONT, 10), insertbackground=T["text"],
+        tk.Label(parent, text=title, bg=T["bg"], fg=T["title"], font=(FONT, 11), anchor="w").pack(
+            fill="x", pady=(S(10), S(3)))
+        outer = tk.Frame(parent, bg=T["border"]); outer.pack(fill="x")
+        c = tk.Frame(outer, bg=T["card"]); c.pack(fill="x", padx=1, pady=1)
+        inner = tk.Frame(c, bg=T["card"]); inner.pack(fill="x", padx=S(14), pady=(S(6), S(10)))
+        if sub:
+            tk.Label(inner, text=sub, bg=T["card"], fg=T["faint"], font=(FONT, 8), anchor="w").pack(
+                fill="x", pady=(0, S(4)))
+        return inner
+
+    def _row(self, parent, label):
+        T, S = THEME, self.S
+        row = tk.Frame(parent, bg=T["card"]); row.pack(fill="x", pady=(S(5), 0))
+        tk.Label(row, text=label, bg=T["card"], fg=T["muted"], font=(FONT, 9), anchor="w", width=11).pack(side="left")
+        return row
+
+    def _dropdown(self, parent, label, var, options, command, placeholder="Choose…"):
+        row = self._row(parent, label)
+        dd = Dropdown(row, var, options, command=command, placeholder=placeholder, scale=self.scale)
+        dd.pack(side="left", fill="x", expand=True)
+        row.dropdown = dd
+        return row
+
+    def _note(self, parent):
+        T, S = THEME, self.S
+        lbl = tk.Label(parent, bg=T["card"], fg=T["muted"], font=(FONT, 8), anchor="w", justify="left",
+                       wraplength=S(420))
+        lbl.pack(fill="x", pady=(S(2), S(1)), padx=(S(84), 0))
+        return lbl
+
+    def _entry(self, parent, label, value, browse=False, hint=None):
+        T, S = THEME, self.S
+        row = self._row(parent, label)
+        e = tk.Entry(row, bg=T["field"], fg=T["text"], bd=0, font=(FONT, 10), insertbackground=T["text"],
                      highlightthickness=1, highlightbackground=T["border"], highlightcolor=T["muted"])
         e.insert(0, value)
-        e.pack(side="left", fill="x", expand=True, ipady=S(6))
+        e.pack(side="left", fill="x", expand=True, ipady=S(5))
         if browse:
             def pick():
                 from tkinter import filedialog
@@ -3476,12 +3598,16 @@ class Setup:
                                             initialdir=str(context_root() or "") or None)
                 if d:
                     e.delete(0, "end"); e.insert(0, d)
-            Pill(row, "Browse…", pick, font_size=8, padx=8, pady=5).pack(side="left", padx=(S(6), 0))
+            Pill(row, "Browse…", pick, bg=T["field"], hover=T["field_hover"], font_size=8, padx=8, pady=5,
+                 tip="Optional project folder (.pdf .docx .md .txt) the AI may use").pack(side="left", padx=(S(6), 0))
+        if hint:
+            tk.Label(parent, text=hint, bg=T["card"], fg=T["faint"], font=(FONT, 8), anchor="w").pack(
+                fill="x", padx=(S(84), 0), pady=(S(2), 0))
         return e
 
     def _show_key_entry(self):
         self.key_change.pack_forget()
-        self.key_entry.pack(side="left", fill="x", expand=True, ipady=self.S(6))
+        self.key_entry.pack(side="left", fill="x", expand=True, ipady=self.S(5), padx=(self.S(84), 0))
         self.key_btn.pack(side="left", padx=(self.S(6), 0))
         self.key_entry.focus_set()
 
@@ -3493,8 +3619,18 @@ class Setup:
         self.msg.config(text="")
         self._refresh()
 
+    def _notes_changed(self):
+        if self.notes_var.get() == "custom":
+            self._edit_notes()
+        else:
+            (APP_DATA / "notes_prompt.md").unlink(missing_ok=True)      # back to the default instructions
+
+    def _edit_notes(self):
+        notes_editor(self.root, self.scale,
+                     on_done=lambda: self.notes_var.set("custom" if notes_custom() else "default"))
+
     def _refresh(self):
-        T = THEME
+        T, S = THEME, self.S
         busy = getattr(self, "_downloading", False)
         mode = self.speech.get()
         name, desc = SPEECH_MODES[mode]
@@ -3502,20 +3638,22 @@ class Setup:
         if not busy:
             self.bar.pack_forget()
             if not missing:
-                self.model_lbl.config(text=f"✓  {name} ready · runs locally, audio never leaves this PC", fg=T["me"])
+                self.model_lbl.config(text=f"✓  {name} ready", fg=T["me"])
                 self.dl_btn.pack_forget()
             else:
-                size = " + ".join(sz for _, _, sz in missing)
-                self.model_lbl.config(text=f"{name}: {desc}. Downloaded once, then runs locally.", fg=T["muted"])
-                self.dl_btn.config(text=f"Download {' + '.join(n for n, _, _ in missing)} ({size})")
-                self.dl_btn.pack(side="left")
-        if self.diar_path:
-            self.diar_lbl.config(text="✓  Speaker model ready. In person: splits the room mic; online: splits the "
-                                      "other participants.", fg=T["me"])
+                n, _, size = missing[0]
+                self.model_lbl.config(text="Needs a one-time download.", fg=T["muted"])
+                self.dl_btn.config(text=f"Download {n} ({size})")
+                self.dl_btn.pack(side="left", padx=(S(84), 0), pady=(0, S(4)))
+        if self.diar_var.get() == "off":
+            self.diar_lbl.config(text="Everyone on the other side is shown as \"Them\".", fg=T["faint"])
+            self.diar_btn.pack_forget()
+        elif self.diar_path:
+            self.diar_lbl.config(text="✓  Speaker model ready · click a label later to name a person", fg=T["me"])
             self.diar_btn.pack_forget()
         else:
-            self.diar_lbl.config(text="Speaker model not installed yet (runs locally).", fg=T["muted"])
-            self.diar_btn.pack(anchor="w", pady=(self.S(4), 0))
+            self.diar_lbl.config(text="Needs a one-time download.", fg=T["muted"])
+            self.diar_btn.pack(anchor="w", padx=(S(84), 0), pady=(0, S(4)), after=self.diar_lbl)
         p = self.prov.get()
         for w in (self.key_entry, self.key_btn, self.key_change):
             w.pack_forget()
@@ -3524,32 +3662,28 @@ class Setup:
             if self.ai_model.get() not in opts:
                 saved = load_ui_settings().get(f"{p}_model")
                 self.ai_model.set(saved if saved in opts else next(iter(opts)))
-            menu = self.ai_menu["menu"]
-            menu.delete(0, "end")
-            for key, (label, _, _) in opts.items():
-                menu.add_command(label=label, command=lambda k=key: (self.ai_model.set(k), self._refresh()))
-            self.ai_label.set(opts[self.ai_model.get()][0])
-            self.aim_row.pack(fill="x", pady=(self.S(6), 0), after=self.key_entry.master)
+            self.aim_row.dropdown.set_options([(k, label) for k, (label, _, _) in opts.items()])
+            self.key_row.pack(fill="x", after=self.key_lbl)
+            self.aim_row.pack(fill="x", pady=(S(6), 0), after=self.key_row)
+            self.notes_row.pack(fill="x", pady=(S(6), 0), after=self.aim_row)
+            self.ctx_box.pack(fill="x", after=self.type_var_row)
         else:
-            self.aim_row.pack_forget()
+            self.key_row.pack_forget(); self.aim_row.pack_forget(); self.notes_row.pack_forget()
+            self.ctx_box.pack_forget()
         if p in PROVIDERS:
             info = PROVIDERS[p]
             if self.key:
                 self.key_lbl.config(text=f"✓  {info['label']} key saved (…{self.key[-4:]})", fg=T["me"])
-                self.key_change.pack(side="left")
+                self.key_change.pack(side="left", padx=(S(84), 0))
             else:
-                self.key_lbl.config(text=f"Paste your {info['label']} API key ({info['hint']}). It is checked and "
-                                         f"stored for your Windows user only. Get one at {info['url']}", fg=T["muted"])
+                self.key_lbl.config(text=f"Paste your API key ({info['hint']}) · get one at "
+                                         f"{info['url'].split('//')[1].split('/')[0]}", fg=T["muted"])
                 self._show_key_entry()
-            self.ctx_box.pack(fill="x", after=self.title_e.master)
         elif p == "none":
-            self.key_lbl.config(text="Transcript only: you can record, transcribe and copy the transcript after the "
-                                     "meeting. Questions, recap and notes are hidden, nothing is sent to an AI. "
-                                     "You can add a key later under •••.", fg=T["text"])
-            self.ctx_box.pack_forget()
+            self.key_lbl.config(text="Record, transcribe and copy the transcript. Questions, recap and notes are "
+                                     "hidden. You can add a key later.", fg=T["muted"])
         else:
-            self.key_lbl.config(text="Please choose one.", fg=T["muted"])
-            self.ctx_box.pack_forget()
+            self.key_lbl.config(text="Choose an AI, or None for transcript only.", fg=T["muted"])
 
     def download(self):
         """Download every model the chosen speech mode still needs, one after the other."""
@@ -3561,7 +3695,7 @@ class Setup:
             return
         self._downloading = True
         self.dl_btn.pack_forget()
-        self.bar.pack(fill="x", expand=True, pady=(self.S(4), 0))
+        self.bar.pack(fill="x", expand=True, padx=(self.S(84), 0), pady=(self.S(2), self.S(4)))
         self.model_lbl.config(text="Downloading… 0%", fg=T["muted"])
 
         def run():
@@ -3623,7 +3757,7 @@ class Setup:
                     self._refresh()
                 elif kind == "dderr":
                     self.diar_lbl.config(text=f"Download failed: {p}", fg=T["danger"])
-                    self.diar_btn.pack(anchor="w", pady=(self.S(4), 0))
+                    self.diar_btn.pack(anchor="w", padx=(self.S(84), 0), pady=(0, self.S(4)), after=self.diar_lbl)
                 elif kind == "dlerr":
                     self._downloading = False
                     self._refresh()
@@ -3663,9 +3797,9 @@ class Setup:
         self.cancel.set()
         title = self.title_e.get().strip() or "Meeting"
         ctx = self.ctx_e.get().strip() or None
-        mic_only = self.mic_only.get()
-        save_ui_settings(diarize=self.diarize.get())
-        diarize = self.diarize.get() and bool(self.diar_path)
+        mic_only = self.type_var.get() == "inperson"
+        save_ui_settings(diarize=self.diar_var.get() == "on")
+        diarize = self.diar_var.get() == "on" and bool(self.diar_path)
         self.root.unbind_all("<MouseWheel>")
         self.wrap.destroy()
         self.root.protocol("WM_DELETE_WINDOW", lambda: None)

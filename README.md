@@ -20,8 +20,8 @@ Optionally add an AI assistant (Claude or OpenAI) for quick questions during the
 Recordings, transcripts and notes are saved to `Documents\Meeting Copilot`. Everything else (devices, speaker names,
 voice filter, project folder as context, re-transcribe) is in the **•••** menu. Use a headset for the best results.
 
-**Speech model:** Cohere Transcribe (most accurate, default), Parakeet Ultra (faster, for PCs without a graphics chip)
-or both. **AI model:** a few tested Claude and OpenAI models. Change both under **•••**.
+**Speech model:** Cohere Transcribe (most accurate, default) or Parakeet Ultra (faster, for PCs without a graphics chip).
+**AI model:** a few tested Claude and OpenAI models. **Notes style:** keep the default or write your own instructions. All of it can be changed under **•••**.
 
 **Meeting reminder:** when Teams, Zoom or Webex starts using your microphone and you are not recording, the app comes
 to the front and asks whether to record. Turn on **••• → Start with Windows** so it is always ready.
