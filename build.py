@@ -61,6 +61,7 @@ def main():
 
     app_dir = DIST / NAME
     shutil.copy(HERE / "README.md", app_dir / "README.md")
+    shutil.copy(HERE / "LICENSE", app_dir / "LICENSE.txt")
     version = re.search(r'APP_VERSION = "([^"]+)"', (HERE / "meeting_copilot.py").read_text(encoding="utf-8")).group(1)
     zip_path = DIST / f"Meeting-Copilot-{version}.zip"   # upload to a GitHub release tagged v<version>
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:

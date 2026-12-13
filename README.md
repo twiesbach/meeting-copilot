@@ -44,4 +44,8 @@ added to the AI instructions) and `notes_prompt.md` (your own meeting-notes temp
 ## Credits
 
 Speech: [transcribe-cpp](https://pypi.org/project/transcribe-cpp/) with Parakeet and Cohere Transcribe · Speakers: NVIDIA Sortformer ·
-Voice profile: sherpa-onnx (3D-Speaker CAM++). Model licenses apply to the downloaded model files.
+Voice profile: sherpa-onnx (3D-Speaker CAM++).
+
+## License
+
+MIT, see [LICENSE](LICENSE). Model licenses apply to the downloaded model files.
